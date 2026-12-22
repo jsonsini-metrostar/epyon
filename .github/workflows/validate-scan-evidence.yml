@@ -1,0 +1,212 @@
+name: Synthetic scan evidence signing validation
+
+on:
+  push:
+    branches: [MID-7117-synthetic-signing-validation]
+    paths: [.github/workflows/validate-scan-evidence.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create synthetic signing-only source records
+        shell: python
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/synthetic-scan
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["OUTPUT_DIR"])
+          root.mkdir(mode=0o700)
+          scan_id = "synthetic-signing-only"
+          target = {
+              "repository": "https://github.com/" + os.environ["GITHUB_REPOSITORY"],
+              "commit_sha": os.environ["GITHUB_SHA"],
+          }
+          documents = {
+              "scan-manifest.json": {
+                  "scan_metadata": {"scan_id": scan_id},
+                  "target": target,
+                  "evidence_mode": "synthetic signing validation; no scanner executed",
+              },
+              "scan-metadata.json": {
+                  "scan_id": scan_id,
+                  "target": target,
+                  "evidence_mode": "synthetic signing validation; no scanner executed",
+              },
+              "security-findings-summary.json": {
+                  "findings": [],
+                  "evidence_mode": "synthetic; not a clean scan or control assessment",
+              },
+              "security-findings-filtered.json": {
+                  "findings": [],
+                  "evidence_mode": "synthetic; not a clean scan or control assessment",
+              },
+          }
+          for name, document in documents.items():
+              (root / name).write_text(json.dumps(document, sort_keys=True) + "\n")
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: synthetic-signing-only
+          path: ${{ runner.temp }}/synthetic-scan/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: fixture
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: MetroStar/epyon/.github/workflows/attest-scan-evidence.yml@b60aa766e232f8ad7ea2b6d20bf2a95166d8308d
+    with:
+      artifact_name: synthetic-signing-only
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: attested-synthetic-signing-only
+          path: ${{ runner.temp }}/signed-synthetic
+          digest-mismatch: error
+
+      - name: Verify genuine bundle with established identity policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAYLOAD_DIR: ${{ runner.temp }}/signed-synthetic
+          RECEIPT_DIR: ${{ runner.temp }}/verification-receipts
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = jsonsini-metrostar/epyon
+          test "$(gh api repos/jsonsini-metrostar/epyon --jq .id)" = 1490358794
+          mkdir -m 700 "$RECEIPT_DIR"
+          manifest="$PAYLOAD_DIR/scan-evidence-manifest.json"
+          bundle="$PAYLOAD_DIR/scan-evidence-attestation.jsonl"
+          policy=(
+            --repo jsonsini-metrostar/epyon
+            --bundle "$bundle"
+            --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml
+            --signer-digest b60aa766e232f8ad7ea2b6d20bf2a95166d8308d
+            --source-digest "$GITHUB_SHA"
+            --cert-oidc-issuer https://token.actions.githubusercontent.com
+            --deny-self-hosted-runners
+            --predicate-type https://slsa.dev/provenance/v1
+          )
+          gh attestation verify "$manifest" "${policy[@]}" --format json \
+            > "$RECEIPT_DIR/verified-attestation.json"
+          cp "$manifest" "$RECEIPT_DIR/original-manifest.json"
+          cp "$manifest" "$RECEIPT_DIR/altered-manifest.json"
+          printf '\n' >> "$RECEIPT_DIR/altered-manifest.json"
+          if gh attestation verify "$RECEIPT_DIR/altered-manifest.json" "${policy[@]}" \
+              > "$RECEIPT_DIR/altered-manifest-refusal.txt" 2>&1; then
+            echo "::error::Altered manifest was accepted"
+            exit 1
+          fi
+          if gh attestation verify "$manifest" --bundle "$bundle" --repo MetroStar/epyon \
+              --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml \
+              --signer-digest b60aa766e232f8ad7ea2b6d20bf2a95166d8308d \
+              > "$RECEIPT_DIR/wrong-caller-refusal.txt" 2>&1; then
+            echo "::error::Wrong caller was accepted"
+            exit 1
+          fi
+          if gh attestation verify "$manifest" --bundle "$bundle" --repo jsonsini-metrostar/epyon \
+              --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml \
+              --signer-digest 0000000000000000000000000000000000000000 \
+              > "$RECEIPT_DIR/wrong-revision-refusal.txt" 2>&1; then
+            echo "::error::Wrong signer revision was accepted"
+            exit 1
+          fi
+          if gh attestation verify "$manifest" --bundle "$bundle" --repo jsonsini-metrostar/epyon \
+              --signer-workflow MetroStar/epyon/.github/workflows/epyon-scan.yml \
+              > "$RECEIPT_DIR/wrong-workflow-refusal.txt" 2>&1; then
+            echo "::error::Wrong signer workflow was accepted"
+            exit 1
+          fi
+
+      - name: Bind certificate identity and every synthetic payload member
+        shell: python
+        env:
+          PAYLOAD_DIR: ${{ runner.temp }}/signed-synthetic
+          RECEIPT_DIR: ${{ runner.temp }}/verification-receipts
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["PAYLOAD_DIR"])
+          receipts = Path(os.environ["RECEIPT_DIR"])
+          verified = json.loads((receipts / "verified-attestation.json").read_bytes())
+          if not verified:
+              raise ValueError("Verifier returned no verified attestations")
+          for result in verified:
+              certificate = result["verificationResult"]["signature"]["certificate"]
+              if str(certificate.get("sourceRepositoryIdentifier")) != "1490358794":
+                  raise ValueError("Verified certificate numeric caller identity differs")
+          manifest = json.loads((root / "scan-evidence-manifest.json").read_bytes())
+          if manifest["invocation"]["repository"] != os.environ["GITHUB_REPOSITORY"]:
+              raise ValueError("Final manifest caller differs")
+          if manifest["invocation"]["commit_sha"] != os.environ["GITHUB_SHA"]:
+              raise ValueError("Final manifest caller revision differs")
+          if manifest["invocation"]["run_id"] != os.environ["GITHUB_RUN_ID"]:
+              raise ValueError("Final manifest run differs")
+          expected = set(manifest["file_hashes"]) | {
+              "scan-evidence-manifest.json", "scan-evidence-attestation.jsonl",
+          }
+          actual = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+          if expected != actual or any(path.is_symlink() for path in root.rglob("*")):
+              raise ValueError("Synthetic payload membership differs")
+          for name, digest in manifest["file_hashes"].items():
+              if "sha256:" + hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                  raise ValueError("Synthetic payload bytes differ")
+          report = root / "security-findings-summary.json"
+          original = report.read_bytes()
+          report.write_bytes(original + b" ")
+          if "sha256:" + hashlib.sha256(report.read_bytes()).hexdigest() == manifest["file_hashes"][report.name]:
+              raise ValueError("Altered report was accepted")
+          report.write_bytes(original)
+          receipt = {
+              "mode": "genuine signing of synthetic fixtures only; no scan or assessment",
+              "caller_repository": os.environ["GITHUB_REPOSITORY"],
+              "caller_repository_id": 1490358794,
+              "caller_revision": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "signer_revision": "b60aa766e232f8ad7ea2b6d20bf2a95166d8308d",
+              "manifest_sha256": hashlib.sha256((root / "scan-evidence-manifest.json").read_bytes()).hexdigest(),
+              "bound_members": manifest["file_hashes"],
+              "genuine_signature_verified": True,
+              "certificate_numeric_caller_verified": True,
+              "altered_manifest_refused": True,
+              "altered_report_refused": True,
+              "wrong_caller_refused": True,
+              "wrong_signer_revision_refused": True,
+              "wrong_signer_workflow_refused": True,
+              "midas_records_admitted": 0,
+              "private_repository_entitlement_proven": False,
+              "consumer_trust_activated": False,
+          }
+          (receipts / "signing-validation-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: synthetic-signing-verification
+          path: ${{ runner.temp }}/verification-receipts/
+          if-no-files-found: error
+          retention-days: 7
