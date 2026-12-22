@@ -66,7 +66,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    uses: MetroStar/epyon/.github/workflows/attest-scan-evidence.yml@b60aa766e232f8ad7ea2b6d20bf2a95166d8308d
+    uses: jsonsini-metrostar/epyon/.github/workflows/attest-scan-evidence.yml@b60aa766e232f8ad7ea2b6d20bf2a95166d8308d
     with:
       artifact_name: synthetic-signing-only
 
@@ -101,7 +101,7 @@ jobs:
           policy=(
             --repo jsonsini-metrostar/epyon
             --bundle "$bundle"
-            --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml
+            --signer-workflow jsonsini-metrostar/epyon/.github/workflows/attest-scan-evidence.yml
             --signer-digest b60aa766e232f8ad7ea2b6d20bf2a95166d8308d
             --source-digest "$GITHUB_SHA"
             --cert-oidc-issuer https://token.actions.githubusercontent.com
@@ -119,21 +119,21 @@ jobs:
             exit 1
           fi
           if gh attestation verify "$manifest" --bundle "$bundle" --repo MetroStar/epyon \
-              --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml \
+              --signer-workflow jsonsini-metrostar/epyon/.github/workflows/attest-scan-evidence.yml \
               --signer-digest b60aa766e232f8ad7ea2b6d20bf2a95166d8308d \
               > "$RECEIPT_DIR/wrong-caller-refusal.txt" 2>&1; then
             echo "::error::Wrong caller was accepted"
             exit 1
           fi
           if gh attestation verify "$manifest" --bundle "$bundle" --repo jsonsini-metrostar/epyon \
-              --signer-workflow MetroStar/epyon/.github/workflows/attest-scan-evidence.yml \
+              --signer-workflow jsonsini-metrostar/epyon/.github/workflows/attest-scan-evidence.yml \
               --signer-digest 0000000000000000000000000000000000000000 \
               > "$RECEIPT_DIR/wrong-revision-refusal.txt" 2>&1; then
             echo "::error::Wrong signer revision was accepted"
             exit 1
           fi
           if gh attestation verify "$manifest" --bundle "$bundle" --repo jsonsini-metrostar/epyon \
-              --signer-workflow MetroStar/epyon/.github/workflows/epyon-scan.yml \
+              --signer-workflow jsonsini-metrostar/epyon/.github/workflows/epyon-scan.yml \
               > "$RECEIPT_DIR/wrong-workflow-refusal.txt" 2>&1; then
             echo "::error::Wrong signer workflow was accepted"
             exit 1
@@ -189,6 +189,8 @@ jobs:
               "run_id": os.environ["GITHUB_RUN_ID"],
               "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
               "signer_revision": "b60aa766e232f8ad7ea2b6d20bf2a95166d8308d",
+              "signer_repository": "jsonsini-metrostar/epyon",
+              "upstream_namespace_validated": False,
               "manifest_sha256": hashlib.sha256((root / "scan-evidence-manifest.json").read_bytes()).hexdigest(),
               "bound_members": manifest["file_hashes"],
               "genuine_signature_verified": True,
